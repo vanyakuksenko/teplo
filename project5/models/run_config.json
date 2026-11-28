@@ -1,0 +1,99 @@
+{
+  "rows": 4800,
+  "features": [
+    "heated_volume_m3",
+    "outdoor_temp_c",
+    "wind_speed_ms",
+    "gsop",
+    "wall_thickness_m",
+    "wall_insulation_mm",
+    "window_area_m2",
+    "floor",
+    "floors_total",
+    "external_walls_n",
+    "indoor_setpoint_c",
+    "work_hours_week",
+    "work_days_year",
+    "visitors_day",
+    "internal_gains_w_m2",
+    "building_age",
+    "years_since_retrofit",
+    "window_to_volume",
+    "premises_type",
+    "wall_material",
+    "window_type",
+    "attic_insulation",
+    "floor_base",
+    "heating_type",
+    "weather_compensation",
+    "metering_type",
+    "ventilation_type"
+  ],
+  "categorical": [
+    "premises_type",
+    "wall_material",
+    "window_type",
+    "attic_insulation",
+    "floor_base",
+    "heating_type",
+    "weather_compensation",
+    "metering_type",
+    "ventilation_type"
+  ],
+  "monotone_constraints": {
+    "heated_volume_m3": 1,
+    "gsop": 1,
+    "window_area_m2": 1,
+    "indoor_setpoint_c": 1,
+    "outdoor_temp_c": -1
+  },
+  "loss": "Tweedie:variance_power=1.5",
+  "target": "heat_gcal",
+  "target_stats": {
+    "mean": 0.5016552083333333,
+    "median": 0.4,
+    "zero_share": 0.06916666666666667,
+    "max": 3.608
+  },
+  "cv": {
+    "overall": {
+      "rmse": 0.20576589845809962,
+      "mae": 0.1114851397186717,
+      "r2": 0.7751469414324474,
+      "mape_pct": 28.9284274108285
+    },
+    "folds": [
+      {
+        "rmse": 0.18959310627928527,
+        "mae": 0.10455433828991184,
+        "r2": 0.7737541868458672,
+        "mape_pct": 29.522699312113016,
+        "fold": 1,
+        "best_iteration": 199
+      },
+      {
+        "rmse": 0.23144806303082752,
+        "mae": 0.12216469005152421,
+        "r2": 0.758192255896856,
+        "mape_pct": 32.591817489801315,
+        "fold": 2,
+        "best_iteration": 199
+      },
+      {
+        "rmse": 0.19079253925506778,
+        "mae": 0.10679938474739109,
+        "r2": 0.7973285883925167,
+        "mape_pct": 24.08483812696078,
+        "fold": 3,
+        "best_iteration": 199
+      }
+    ]
+  },
+  "final_iterations": 218,
+  "params": {
+    "learning_rate": 0.05,
+    "depth": 7,
+    "l2_leaf_reg": 6.0,
+    "seed": 42
+  }
+}
