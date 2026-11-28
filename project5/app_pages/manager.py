@@ -96,8 +96,14 @@ if model is not None and not readings.empty:
     expected = readings["expected_gcal"].where(readings["expected_gcal"] > 0)
     readings["delta_pct"] = readings["delta_gcal"] / expected * 100
 
-tab_compare, tab_passports, tab_weather = st.tabs(
-    ["Сравнение расхода", "Паспорта отделений", "Справочник погоды"]
+tab_compare, tab_passports, tab_weather, tab_electricity, tab_water = st.tabs(
+    [
+        "Сравнение расхода",
+        "Паспорта отделений",
+        "Справочник погоды",
+        "Электричество",
+        "Вода",
+    ]
 )
 
 with tab_compare:
@@ -486,6 +492,243 @@ with tab_passports:
             mime="text/csv",
             icon=":material/download:",
         )
+
+def show_resource_analytics(
+    tab,
+    *,
+    resource: str,
+    actual_column: str,
+    estimated_column: str,
+    unit: str,
+    cost_column: str,
+    normalization_column: str,
+    normalization_label: str,
+    comparison_denominator: str,
+) -> None:
+    """Show filtered resource analytics, positive-deviation ranking and peers."""
+    with tab:
+        frame = (
+            db.get_all_electricity_readings()
+            if resource == "electricity"
+            else db.get_all_water_readings()
+        )
+        if frame.empty:
+            st.info(f"Пока нет записей по ресурсу «{unit}».")
+            return
+
+        f1, f2 = st.columns(2)
+        periods = ["Все периоды"] + sorted(frame["period"].dropna().unique().tolist(), reverse=True)
+        period_filter = f1.selectbox("Период", periods, key=f"mgr_{resource}_period")
+        available_regions = sorted(frame["region"].dropna().astype(str).unique().tolist())
+        region_filter = f2.multiselect(
+            "Регионы", available_regions, default=available_regions,
+            key=f"mgr_{resource}_regions", placeholder="Все регионы"
+        )
+        search = st.text_input(
+            "Поиск отделения", key=f"mgr_{resource}_search",
+            placeholder="название, адрес или ID"
+        )
+
+        view = frame.copy()
+        if period_filter != "Все периоды":
+            view = view[view["period"] == period_filter]
+        if region_filter:
+            view = view[view["region"].isin(region_filter)]
+        if search.strip():
+            needle = search.strip()
+            text = (
+                view["name"].fillna("").astype(str) + " "
+                + view["address"].fillna("").astype(str) + " "
+                + view["object_id"].fillna("").astype(str)
+            )
+            view = view[text.str.contains(needle, case=False, regex=False)]
+
+        if view.empty:
+            st.info("По выбранным фильтрам данных нет.")
+            return
+
+        actual_numeric = pd.to_numeric(view[actual_column], errors="coerce")
+        estimated_numeric = pd.to_numeric(view[estimated_column], errors="coerce")
+        view[actual_column] = actual_numeric
+        view[estimated_column] = estimated_numeric
+        view["delta"] = actual_numeric - estimated_numeric
+        denominator = estimated_numeric.where(estimated_numeric > 0)
+        view["delta_pct"] = view["delta"] / denominator * 100
+        view["unit"] = unit
+        positive = view["delta"].where(view[actual_column].notna() & (view["delta"] > 0))
+        # Cost impact is actual excess multiplied by the stored unit tariff.
+        if resource == "electricity":
+            tariffs = pd.to_numeric(view["tariff_per_kwh"], errors="coerce")
+        else:
+            tariffs = pd.to_numeric(view["tariff_per_m3"], errors="coerce")
+        view["potential_overrun_cost"] = (positive.clip(lower=0) * tariffs).fillna(0)
+
+        actual_present = view[actual_column].notna()
+        actual_sum = float(view.loc[actual_present, actual_column].sum())
+        estimate_sum = float(view[estimated_column].sum())
+        total_cost = float(pd.to_numeric(view[cost_column], errors="coerce").fillna(0).sum())
+        offices_with_readings = int(view.loc[actual_present, "object_id"].nunique())
+        overrun_offices = int(view.loc[actual_present & (view["delta"] > 0), "object_id"].nunique())
+        potential_overrun_total = float(view["potential_overrun_cost"].sum())
+        k1, k2, k3, k4, k5, k6 = st.columns(6)
+        k1.metric(
+            f"Факт, {unit}",
+            ui.fmt_number(actual_sum, 2) if actual_present.any() else "—",
+        )
+        k2.metric(f"Расчёт, {unit}", ui.fmt_number(estimate_sum, 2))
+        k3.metric("Расчётная стоимость", ui.fmt_number(total_cost, 2))
+        k4.metric("Отделений с показаниями", f"{offices_with_readings}")
+        k5.metric("С перерасходом", f"{overrun_offices}")
+        k6.metric("Потенциальная стоимость перерасхода", ui.fmt_number(potential_overrun_total, 2))
+
+        st.caption(
+            "Потенциальная стоимость перерасхода рассчитана по тарифу; "
+            "это оценка, а не гарантированная экономия."
+        )
+        table = view[[
+            "object_id", "name", "region", actual_column, estimated_column,
+            "delta", "delta_pct", "unit", "potential_overrun_cost"
+        ]].copy()
+        table = table.rename(columns={
+            "object_id": "ID", "name": "Отделение", "region": "Регион",
+            actual_column: f"Факт, {unit}", estimated_column: f"Расчёт, {unit}",
+            "delta": f"Отклонение, {unit}", "delta_pct": "Отклонение, %",
+            "unit": "Единица", "potential_overrun_cost": "Потенциальная стоимость перерасхода",
+        })
+        st.dataframe(
+            table, hide_index=True,
+            column_config={
+                f"Факт, {unit}": st.column_config.NumberColumn(format="%.2f"),
+                f"Расчёт, {unit}": st.column_config.NumberColumn(format="%.2f"),
+                f"Отклонение, {unit}": st.column_config.NumberColumn(format="%+.2f"),
+                "Отклонение, %": st.column_config.NumberColumn(format="%+.1f%%"),
+                "Потенциальная стоимость перерасхода": st.column_config.NumberColumn(format="%.2f"),
+            },
+            alt=f"Показания и расчёты по {unit}"
+        )
+        st.download_button(
+            f"Скачать данные по {unit} в CSV",
+            data=table.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{resource}_analytics.csv", mime="text/csv",
+            key=f"mgr_{resource}_csv"
+        )
+
+        chart = view[view[actual_column].notna()].copy()
+        if not chart.empty:
+            chart["label"] = chart["name"].astype(str) + " · " + chart["period"].astype(str)
+            chart_view = chart[["label", actual_column, estimated_column]].set_index("label")
+            chart_view = chart_view.rename(columns={actual_column: "Факт", estimated_column: "Расчёт"})
+            st.subheader("Факт и расчёт")
+            st.bar_chart(chart_view.head(100), y_label=unit)
+            ranking = chart[chart["delta"] > 0].sort_values("delta", ascending=False).head(10)
+            if not ranking.empty:
+                st.subheader("Наибольшее положительное отклонение")
+                ranking = ranking.assign(label=ranking["name"].astype(str) + " · " + ranking["period"].astype(str))
+                st.bar_chart(ranking.set_index("label")[["delta"]], y_label=unit)
+
+        st.subheader("Сравнение с аналогичными отделениями")
+        # Peer comparison is strictly actual-only and uses the selected single period.
+        if period_filter == "Все периоды":
+            st.info("Для сравнения аналогов выберите один период.")
+        else:
+            _show_peer_comparison(
+                frame=frame,
+                view=view,
+                period=period_filter,
+                actual_column=actual_column,
+                resource=resource,
+                normalization_label=normalization_label,
+                comparison_denominator=comparison_denominator,
+            )
+
+
+def _show_peer_comparison(
+    *, frame: pd.DataFrame, view: pd.DataFrame, period: str,
+    actual_column: str, resource: str, normalization_label: str,
+    comparison_denominator: str,
+) -> None:
+        """Render actual-only median peer comparison for a selected office."""
+        candidate_rows = view[view[actual_column].notna()]
+        if candidate_rows.empty:
+            st.info("В отфильтрованных данных нет фактических показаний для выбора аналога.")
+            return
+        unique_candidates = candidate_rows.drop_duplicates("object_id")
+        peer_object_labels = [
+            f"{row['name']} · {row['object_id']}"
+            for _, row in unique_candidates.iterrows()
+        ]
+        peer_label_to_id = dict(zip(peer_object_labels, unique_candidates["object_id"].tolist()))
+        selected_peer_label = st.selectbox(
+            "Отделение для сравнения", peer_object_labels,
+            key=f"mgr_{resource}_peer_object"
+        )
+        selected_object_id = peer_label_to_id[selected_peer_label]
+        selected_row = candidate_rows[candidate_rows["object_id"] == selected_object_id].iloc[0]
+        premise_type = selected_row.get("premises_type")
+        if not premise_type:
+            st.info("Для группы аналогов нужен тип объекта.")
+            return
+        peers = frame[
+            (frame["period"] == period)
+            & (frame["premises_type"] == premise_type)
+            & frame[actual_column].notna()
+        ].copy()
+        if resource == "electricity":
+            peers["floor_area_m2"] = pd.to_numeric(peers["floor_area_m2"], errors="coerce")
+            peers = peers[peers["floor_area_m2"] > 0].copy()
+            peers["normalized_actual"] = peers[actual_column] / peers["floor_area_m2"]
+        else:
+            peers[comparison_denominator] = pd.to_numeric(peers[comparison_denominator], errors="coerce")
+            peers["working_days"] = pd.to_numeric(peers["working_days"], errors="coerce")
+            denominator_values = peers[comparison_denominator] * peers["working_days"]
+            peers = peers[denominator_values > 0].copy()
+            peers["normalized_actual"] = peers[actual_column] / denominator_values.loc[peers.index]
+        peers = peers.drop_duplicates("object_id")
+        chosen_region = selected_row.get("region")
+        regional_peers = peers[peers["region"] == chosen_region] if pd.notna(chosen_region) else peers.iloc[0:0]
+        if len(regional_peers) >= 5:
+            peers = regional_peers.copy()
+            region_desc = f", регион {chosen_region}"
+        else:
+            region_desc = ", все регионы (региональная группа меньше 5)"
+        if len(peers) < 5:
+            st.info("Недостаточно фактических данных для сравнения")
+        else:
+            selected_peer = peers[peers["object_id"] == selected_object_id]
+            if selected_peer.empty:
+                st.info("Для выбранного отделения нет фактического значения с достаточными данными для нормировки.")
+            else:
+                median_value = float(peers["normalized_actual"].median())
+                st.metric(f"Медиана группы, {normalization_label}", ui.fmt_number(median_value, 3))
+                st.caption(
+                    f"Фактическая медиана по {len(peers)} отделениям; период {period}; "
+                    f"тип объекта {premise_type}{region_desc}. Сравнение использует только факты."
+                )
+
+
+show_resource_analytics(
+        tab_electricity,
+        resource="electricity",
+        actual_column="actual_kwh",
+        estimated_column="estimated_kwh",
+        unit="кВт·ч",
+        cost_column="estimated_cost",
+        normalization_column="floor_area_m2",
+        normalization_label="кВт·ч/м²",
+        comparison_denominator="visitors_per_day",
+    )
+
+show_resource_analytics(
+        tab_water,
+        resource="water",
+        actual_column="actual_m3",
+        estimated_column="estimated_m3",
+        unit="м³",
+        cost_column="estimated_cost",
+        normalization_column="visitors_per_day",
+        normalization_label="м³/посетителя",
+        comparison_denominator="visitors_per_day",
+    )
 
 with tab_weather:
     st.caption(
