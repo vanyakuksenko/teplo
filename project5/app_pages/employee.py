@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import calendar
+import json
+
+import pandas as pd
 import streamlit as st
 
 import db
 import schema
 import ui
+from calculations.electricity import calculate_electricity
+from calculations.water import calculate_water
 from model import file_mtime, load_model_cached
 from paths import MODEL_PATH
 
@@ -557,35 +563,303 @@ if reading_submitted:
 
 history = db.get_readings_for_object(selected)
 if history.empty:
-    st.info("По этому отделению пока нет показаний.")
-    st.stop()
+    st.info("По этому отделению пока нет показаний тепла.")
+else:
+    data = history.copy()
+    if model is not None:
+        data["expected_gcal"] = model.predict(data)
+        data["delta_gcal"] = data["actual_gcal"] - data["expected_gcal"]
+        expected = data["expected_gcal"].where(data["expected_gcal"] > 0)
+        data["delta_pct"] = data["delta_gcal"] / expected * 100
 
-data = history.copy()
-if model is not None:
-    data["expected_gcal"] = model.predict(data)
-    data["delta_gcal"] = data["actual_gcal"] - data["expected_gcal"]
-    expected = data["expected_gcal"].where(data["expected_gcal"] > 0)
-    data["delta_pct"] = data["delta_gcal"] / expected * 100
+    data = data.sort_values("period", ascending=False).head(12)
+    columns = ["period", "actual_gcal"]
+    if model is not None:
+        columns += ["expected_gcal", "delta_gcal", "delta_pct"]
 
-data = data.sort_values("period", ascending=False).head(12)
-columns = ["period", "actual_gcal"]
-if model is not None:
-    columns += ["expected_gcal", "delta_gcal", "delta_pct"]
+    st.markdown("**Последние показания тепла**")
+    st.dataframe(
+        data[columns],
+        hide_index=True,
+        alt="Последние показания отделения и их отклонение от модели",
+        column_config={
+            "period": st.column_config.TextColumn("Период"),
+            "actual_gcal": st.column_config.NumberColumn("Факт, Гкал", format="%.3f"),
+            "expected_gcal": st.column_config.NumberColumn(
+                "Ожидаемо, Гкал", format="%.3f"
+            ),
+            "delta_gcal": st.column_config.NumberColumn(
+                "Разница, Гкал", format="%.3f"
+            ),
+            "delta_pct": st.column_config.NumberColumn("Разница, %", format="%.1f%%"),
+        },
+    )
 
-st.markdown("**Последние показания**")
-st.dataframe(
-    data[columns],
-    hide_index=True,
-    alt="Последние показания отделения и их отклонение от модели",
-    column_config={
-        "period": st.column_config.TextColumn("Период"),
-        "actual_gcal": st.column_config.NumberColumn("Факт, Гкал", format="%.3f"),
-        "expected_gcal": st.column_config.NumberColumn(
-            "Ожидаемо, Гкал", format="%.3f"
-        ),
-        "delta_gcal": st.column_config.NumberColumn(
-            "Разница, Гкал", format="%.3f"
-        ),
-        "delta_pct": st.column_config.NumberColumn("Разница, %", format="%.1f%%"),
-    },
-)
+st.divider()
+st.subheader("Другие ресурсы")
+resource_tabs = st.tabs(["Электричество", "Вода"])
+
+with resource_tabs[0]:
+    st.caption(
+        "Расчётное потребление по введённому оборудованию — оценка, не показание счётчика."
+    )
+    saved_equipment = [
+        item for item in db.get_electricity_equipment(selected)
+        if item.get("active", 1)
+    ]
+    equipment_key = f"emp_electricity_equipment_{selected}"
+    if equipment_key not in st.session_state:
+        st.session_state[equipment_key] = pd.DataFrame(
+            [
+                {"name": item["name"], "power_w": item["power_w"],
+                 "quantity": item["quantity"], "hours_per_day": item["hours_per_day"],
+                 "load_factor": item["load_factor"]}
+                for item in saved_equipment
+            ],
+            columns=["name", "power_w", "quantity", "hours_per_day", "load_factor"],
+        )
+    edited_equipment = st.data_editor(
+        st.session_state[equipment_key],
+        num_rows="dynamic",
+        hide_index=True,
+        key=f"{equipment_key}_editor",
+        column_config={
+            "name": st.column_config.TextColumn("Прибор", required=True),
+            "power_w": st.column_config.NumberColumn("Мощность, Вт", min_value=0.0, step=10.0),
+            "quantity": st.column_config.NumberColumn("Количество", min_value=0, step=1),
+            "hours_per_day": st.column_config.NumberColumn("Часов за календарный день", min_value=0.0, step=0.5),
+            "load_factor": st.column_config.NumberColumn("Коэффициент нагрузки", min_value=0.0, max_value=1.0, step=0.05),
+        },
+        column_order=["name", "power_w", "quantity", "hours_per_day", "load_factor"],
+    )
+    st.caption("Добавляйте строки для новых приборов; удаляйте строку через управление строкой таблицы.")
+
+    electric_record = db.get_electricity_reading(selected, period)
+    days_default = (
+        int(electric_record["days"]) if electric_record
+        else calendar.monthrange(int(period[:4]), int(period[5:7]))[1]
+    )
+    with st.form(f"emp_electricity_form_{selected}_{period}"):
+        st.markdown("**Параметры периода и счётчика**")
+        e1, e2, e3 = st.columns(3)
+        electricity_days = int(e1.number_input(
+            "Дней периода", min_value=0, max_value=31, value=days_default,
+            step=1, key=f"elec_days_{selected}_{period}"
+        ))
+        tariff_kwh = e2.number_input(
+            "Тариф за кВт·ч", min_value=0.0,
+            value=float(electric_record["tariff_per_kwh"]) if electric_record else 0.0,
+            step=0.01, key=f"elec_tariff_{selected}_{period}"
+        )
+        meter_start_e = e3.number_input(
+            "Начальное показание, кВт·ч", min_value=0.0,
+            value=float(electric_record["meter_start"] or 0.0) if electric_record else 0.0,
+            step=0.1, key=f"elec_start_{selected}_{period}"
+        )
+        e4, e5 = st.columns(2)
+        meter_end_e = e4.number_input(
+            "Конечное показание, кВт·ч", min_value=0.0,
+            value=float(electric_record["meter_end"] or 0.0) if electric_record else 0.0,
+            step=0.1, key=f"elec_end_{selected}_{period}"
+        )
+        has_electric_meter = e5.checkbox(
+            "Внести показания счётчика", value=bool(electric_record and electric_record["meter_start"] is not None),
+            key=f"elec_has_meter_{selected}_{period}",
+            help="Если отключено, фактическое потребление будет сохранено как отсутствующее."
+        )
+        note_e = st.text_input(
+            "Примечание", value=(electric_record.get("note") or "") if electric_record else "",
+            key=f"elec_note_{selected}_{period}"
+        )
+        save_electricity = st.form_submit_button("Рассчитать и сохранить", type="primary")
+
+    if save_electricity:
+        try:
+            appliances = []
+            for _, item in edited_equipment.iterrows():
+                if pd.isna(item.get("name")) or not str(item.get("name")).strip():
+                    continue
+                quantity_value = float(item["quantity"])
+                if not quantity_value.is_integer():
+                    raise ValueError("Количество каждого прибора должно быть целым числом.")
+                appliances.append({
+                    "name": str(item["name"]).strip(),
+                    "power_w": float(item["power_w"]),
+                    "quantity": int(quantity_value),
+                    "hours_per_day": float(item["hours_per_day"]),
+                    "load_factor": float(item["load_factor"]),
+                })
+            if has_electric_meter and meter_end_e < meter_start_e:
+                raise ValueError("Конечное показание счётчика меньше начального.")
+            estimate = calculate_electricity(appliances, electricity_days, tariff_kwh)
+            db.save_electricity_equipment(selected, appliances)
+            db.save_electricity_reading({
+                "object_id": selected,
+                "period": period,
+                "days": electricity_days,
+                "appliances": appliances,
+                "meter_start": meter_start_e if has_electric_meter else None,
+                "meter_end": meter_end_e if has_electric_meter else None,
+                "estimated_kwh": estimate["total_kwh"],
+                "tariff_per_kwh": tariff_kwh,
+                "estimated_cost": estimate["estimated_cost"],
+                "note": note_e.strip() or None,
+            })
+            st.session_state.pop(equipment_key, None)
+            ui.flash("success", f"Электричество за {period} рассчитано и сохранено.")
+            st.rerun()
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error(str(exc))
+
+    if electric_record:
+        try:
+            snapshot = json.loads(electric_record["appliances_json"])
+            saved_estimate = calculate_electricity(
+                snapshot, electric_record["days"], electric_record["tariff_per_kwh"]
+            )
+            st.markdown("**Расчётная оценка**")
+            m1, m2 = st.columns(2)
+            m1.metric("Оценка потребления", f"{electric_record['estimated_kwh']:.2f} кВт·ч")
+            m2.metric("Расчётная стоимость", f"{electric_record['estimated_cost']:.2f}")
+            st.dataframe(pd.DataFrame(saved_estimate["breakdown"]), hide_index=True,
+                         column_config={"consumption_kwh": st.column_config.NumberColumn("Расчёт, кВт·ч", format="%.2f")})
+            st.markdown("**Фактическое потребление по счётчику**")
+            if electric_record["actual_kwh"] is None:
+                st.info("Показания счётчика не внесены; фактическое потребление неизвестно.")
+            else:
+                st.metric("Факт", f"{electric_record['actual_kwh']:.2f} кВт·ч")
+                delta_e = electric_record["actual_kwh"] - electric_record["estimated_kwh"]
+                st.metric("Факт − расчёт", f"{delta_e:+.2f} кВт·ч")
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            st.warning(f"Не удалось показать сохранённый расчёт электричества: {exc}")
+    else:
+        st.info("Для выбранного месяца расчёт электричества ещё не сохранён.")
+
+with resource_tabs[1]:
+    st.caption("Оценка формируется только из введённых вами расходов; это не показание счётчика.")
+    water_record = db.get_water_reading(selected, period)
+    with st.form(f"emp_water_form_{selected}_{period}"):
+        st.markdown("**Исходные параметры водопотребления**")
+        wc1, wc2, wc3 = st.columns(3)
+        visitors_day_water = wc1.number_input(
+            "Посетителей в день", min_value=0.0,
+            value=float(water_record["visitors_per_day"]) if water_record else 0.0,
+            step=1.0, key=f"water_visitors_{selected}_{period}"
+        )
+        employees_water = int(wc2.number_input(
+            "Сотрудников", min_value=0, value=int(water_record["employees"]) if water_record else 0,
+            step=1, key=f"water_employees_{selected}_{period}"
+        ))
+        working_days_water = int(wc3.number_input(
+            "Рабочих дней", min_value=0, max_value=31,
+            value=int(water_record["working_days"]) if water_record else days_default,
+            step=1, key=f"water_days_{selected}_{period}"
+        ))
+        wc4, wc5, wc6 = st.columns(3)
+        liters_visitor = wc4.number_input(
+            "Литров на посетителя", min_value=0.0,
+            value=float(water_record["liters_per_visitor"]) if water_record else 0.0,
+            step=0.5, key=f"water_lpv_{selected}_{period}"
+        )
+        liters_employee = wc5.number_input(
+            "Литров на сотрудника за рабочий день", min_value=0.0,
+            value=float(water_record["liters_per_employee_day"]) if water_record else 0.0,
+            step=0.5, key=f"water_lpe_{selected}_{period}"
+        )
+        cleaning_count = int(wc6.number_input(
+            "Количество уборок", min_value=0,
+            value=int(water_record["cleaning_count"]) if water_record else 0,
+            step=1, key=f"water_cleaning_count_{selected}_{period}"
+        ))
+        wc7, wc8, wc9 = st.columns(3)
+        liters_cleaning = wc7.number_input(
+            "Литров на одну уборку", min_value=0.0,
+            value=float(water_record["liters_per_cleaning"]) if water_record else 0.0,
+            step=1.0, key=f"water_lpc_{selected}_{period}"
+        )
+        tariff_m3 = wc8.number_input(
+            "Тариф за м³", min_value=0.0,
+            value=float(water_record["tariff_per_m3"]) if water_record else 0.0,
+            step=0.01, key=f"water_tariff_{selected}_{period}"
+        )
+        has_water_meter = wc9.checkbox(
+            "Внести показания счётчика", value=bool(water_record and water_record["meter_start"] is not None),
+            key=f"water_has_meter_{selected}_{period}"
+        )
+        wm1, wm2 = st.columns(2)
+        meter_start_w = wm1.number_input(
+            "Начальное показание, м³", min_value=0.0,
+            value=float(water_record["meter_start"] or 0.0) if water_record else 0.0,
+            step=0.01, key=f"water_start_{selected}_{period}"
+        )
+        meter_end_w = wm2.number_input(
+            "Конечное показание, м³", min_value=0.0,
+            value=float(water_record["meter_end"] or 0.0) if water_record else 0.0,
+            step=0.01, key=f"water_end_{selected}_{period}"
+        )
+        note_w = st.text_input(
+            "Примечание", value=(water_record.get("note") or "") if water_record else "",
+            key=f"water_note_{selected}_{period}"
+        )
+        save_water = st.form_submit_button("Рассчитать и сохранить", type="primary")
+
+    if save_water:
+        try:
+            if has_water_meter and meter_end_w < meter_start_w:
+                raise ValueError("Конечное показание счётчика меньше начального.")
+            estimate_water = calculate_water(
+                visitors_per_day=visitors_day_water,
+                employees=employees_water,
+                working_days=working_days_water,
+                liters_per_visitor=liters_visitor,
+                liters_per_employee_day=liters_employee,
+                cleaning_count=cleaning_count,
+                liters_per_cleaning=liters_cleaning,
+                tariff_per_m3=tariff_m3,
+            )
+            db.save_water_reading({
+                "object_id": selected,
+                "period": period,
+                "visitors_per_day": visitors_day_water,
+                "employees": employees_water,
+                "working_days": working_days_water,
+                "liters_per_visitor": liters_visitor,
+                "liters_per_employee_day": liters_employee,
+                "cleaning_count": cleaning_count,
+                "liters_per_cleaning": liters_cleaning,
+                "tariff_per_m3": tariff_m3,
+                "meter_start": meter_start_w if has_water_meter else None,
+                "meter_end": meter_end_w if has_water_meter else None,
+                "estimated_m3": estimate_water["total_m3"],
+                "estimated_cost": estimate_water["estimated_cost"],
+                "visitor_consumption_m3": estimate_water["visitor_consumption_m3"],
+                "employee_consumption_m3": estimate_water["employee_consumption_m3"],
+                "cleaning_consumption_m3": estimate_water["cleaning_consumption_m3"],
+                "note": note_w.strip() or None,
+            })
+            ui.flash("success", f"Водопотребление за {period} рассчитано и сохранено.")
+            st.rerun()
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error(str(exc))
+
+    if water_record:
+        st.markdown("**Расчётная оценка**")
+        w1, w2 = st.columns(2)
+        w1.metric("Оценка потребления", f"{water_record['estimated_m3']:.2f} м³")
+        w2.metric("Расчётная стоимость", f"{water_record['estimated_cost']:.2f}")
+        components = pd.DataFrame([
+            {"Составляющая": "Посетители", "Расчёт, м³": water_record["visitor_consumption_m3"]},
+            {"Составляющая": "Сотрудники", "Расчёт, м³": water_record["employee_consumption_m3"]},
+            {"Составляющая": "Уборка", "Расчёт, м³": water_record["cleaning_consumption_m3"]},
+        ])
+        st.dataframe(components, hide_index=True,
+                     column_config={"Расчёт, м³": st.column_config.NumberColumn(format="%.2f")})
+        st.markdown("**Фактическое потребление по счётчику**")
+        if water_record["actual_m3"] is None:
+            st.info("Показания счётчика не внесены; фактическое потребление неизвестно.")
+        else:
+            st.metric("Факт", f"{water_record['actual_m3']:.2f} м³")
+            delta_w = water_record["actual_m3"] - water_record["estimated_m3"]
+            st.metric("Факт − расчёт", f"{delta_w:+.2f} м³")
+    else:
+        st.info("Для выбранного месяца расчёт воды ещё не сохранён.")
